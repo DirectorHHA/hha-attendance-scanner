@@ -407,6 +407,69 @@
 
     <h3>SCAN REGISTRY</h3>
 
+    <!-- ==========================================
+     HISTORICAL ATTENTION RECONCILIATION
+     ========================================== -->
+
+<div
+  id="attentionReconciliationPanel"
+  style="
+    margin-bottom:15px;
+    padding:12px;
+    border:1px solid #d9d9d9;
+    border-radius:6px;
+    background:#fafafa;
+  "
+>
+
+  <strong>
+    HISTORICAL ATTENTION RECONCILIATION
+  </strong>
+
+  <p style="font-size:12px;color:#737373;">
+    Administrative reconciliation of previously
+    investigated scanner transactions.
+    Original scan records will be preserved.
+  </p>
+
+  <input
+    type="file"
+    id="attentionManifestFile"
+    onchange="loadAttentionReconciliationManifest(event)"
+    accept=".json,application/json"
+    style="font-size:12px;"
+  >
+<button
+  type="button"
+  onclick="verifyAttentionReconciliationManifest()"
+  style="
+    display:block;
+    width:100%;
+    margin-top:10px;
+    padding:12px;
+    background:#7c2f39;
+    color:#ffffff;
+    border:0;
+    border-radius:6px;
+    font-weight:bold;
+    cursor:pointer;
+  "
+>
+  VERIFY MANIFEST
+</button>
+  
+  <div
+    id="attentionReconciliationStatus"
+    style="
+      margin-top:10px;
+      font-size:12px;
+    "
+  >
+    No reconciliation manifest loaded.
+  </div>
+
+</div>
+
     <button
   type="button"
   onclick="exportAttendanceRegistryBackup()"
@@ -555,11 +618,21 @@
 
 
   const DB_VERSION =
-    1;
+    2;
 
 
   const STORE_NAME =
     "scanTransactions";
+
+  /*
+ * HHA SCANNER ATTENTION RESOLUTION
+ *
+ * Historical reconciliations are recorded separately.
+ * Original scan transactions remain unchanged.
+ */
+
+const ATTENTION_RESOLUTION_STORE =
+  "attentionResolutions";
 
 
   const INITIAL_RESPONSE_TIMEOUT_MS =
@@ -830,6 +903,39 @@ setInterval(
             const database =
               event.target.result;
 
+/*
+ * ATTENTION RESOLUTION AUDIT STORE
+ *
+ * Stores administrative reconciliation decisions
+ * separately from original scanner transactions.
+ *
+ * Existing scanTransactions records are preserved.
+ */
+
+if (
+  !database.objectStoreNames.contains(
+    ATTENTION_RESOLUTION_STORE
+  )
+) {
+
+  const resolutionStore =
+    database.createObjectStore(
+      ATTENTION_RESOLUTION_STORE,
+      {
+        keyPath: "transactionId"
+      }
+    );
+
+  resolutionStore.createIndex(
+    "resolvedAt",
+    "resolvedAt",
+    {
+      unique: false
+    }
+  );
+
+}
+            
 
             if (
               !database.objectStoreNames.contains(
@@ -1050,6 +1156,266 @@ setInterval(
       }
     );
   }
+
+  // ====================================================
+// HISTORICAL ATTENTION MANIFEST — READ ONLY
+// ====================================================
+
+let attentionReconciliationManifest = null;
+
+  // ====================================================
+// HISTORICAL ATTENTION RECONCILIATION
+// APPROVAL STATE
+// ====================================================
+
+// Verification must be repeated before any audit write.
+// Loading a new manifest invalidates previous approval.
+
+let attentionReconciliationVerified = false;
+
+  // ====================================================
+// HISTORICAL ATTENTION RECONCILIATION
+// READ-ONLY MANIFEST VERIFICATION
+// ====================================================
+
+async function verifyAttentionReconciliationManifest() {
+
+  const statusBox =
+    document.getElementById("attentionReconciliationStatus");
+
+  try {
+
+    if (!db) {
+      throw new Error("Scanner database unavailable.");
+    }
+
+    const manifest = attentionReconciliationManifest;
+
+    if (
+      !manifest ||
+      manifest.school !== "Hamd House Academy" ||
+      manifest.manifestType !==
+        "Historical Scanner ATTENTION Reconciliation" ||
+      manifest.expectedCount !== 243 ||
+      !Array.isArray(manifest.entries) ||
+      manifest.entries.length !== 243
+    ) {
+      throw new Error("Manifest structure or count is invalid.");
+    }
+
+    // ====================================================
+// VERIFY ORIGINAL RECONCILIATION MANIFEST FINGERPRINT
+// ====================================================
+
+const manifestFingerprint =
+  "d80b486d9bf172876e0af3a504899f0db8c0320cae33db0707ff5239cc7da7b0";
+
+const fingerprintContent = manifest.entries
+  .map(function(entry) {
+    return entry.transactionId + "|" + entry.classification;
+  })
+  .sort()
+  .join("\n");
+
+const fingerprintBytes =
+  new TextEncoder().encode(fingerprintContent);
+
+const fingerprintHash =
+  await crypto.subtle.digest("SHA-256", fingerprintBytes);
+
+const calculatedFingerprint =
+  Array.from(new Uint8Array(fingerprintHash))
+    .map(function(byte) {
+      return byte.toString(16).padStart(2, "0");
+    })
+    .join("");
+
+if (calculatedFingerprint !== manifestFingerprint) {
+  throw new Error(
+    "Manifest fingerprint mismatch. " +
+    "The uploaded file does not match the approved reconciliation manifest."
+  );
+}
+
+    const ids = manifest.entries.map(function(entry) {
+      return entry.transactionId;
+    });
+
+    if (
+      ids.some(function(id) {
+        return typeof id !== "string" || !id;
+      }) ||
+      new Set(ids).size !== 243
+    ) {
+      throw new Error("Invalid or duplicate transaction IDs.");
+    }
+
+    const exactCount = manifest.entries.filter(function(entry) {
+      return entry.classification ===
+        "EXACT_TRANSACTION_MATCH_REPORTED";
+    }).length;
+
+    const indirectCount = manifest.entries.filter(function(entry) {
+      return entry.classification ===
+        "INDIRECT_ATTENDANCE_FOUND";
+    }).length;
+
+    if (
+      exactCount !== 239 ||
+      indirectCount !== 4 ||
+      manifest.exactTransactionMatchesReported !== 239 ||
+      manifest.indirectAttendanceEvidenceReported !== 4
+    ) {
+      throw new Error("Reconciliation classifications do not match.");
+    }
+
+    const records = await getAllLocalTransactions();
+
+    const recordMap = new Map(
+      records.map(function(record) {
+        return [record.transactionId, record];
+      })
+    );
+
+    const invalid = manifest.entries.filter(function(entry) {
+
+      const record = recordMap.get(entry.transactionId);
+
+      return (
+        entry.expectedStatus !== "ATTENTION" ||
+        entry.expectedBackendStatus !== "UNKNOWN" ||
+        !record ||
+        record.status !== "ATTENTION" ||
+        !record.backendResult ||
+        record.backendResult.status !== "UNKNOWN"
+      );
+
+    });
+
+    if (invalid.length > 0) {
+      throw new Error(
+        invalid.length +
+        " transactions failed verification. No changes made."
+      );
+    }
+
+    const resolutions = await getAllAttentionResolutions();
+
+    const existingIds = new Set(
+      resolutions.map(function(item) {
+        return item.transactionId;
+      })
+    );
+
+    const alreadyRecorded = ids.filter(function(id) {
+      return existingIds.has(id);
+    }).length;
+
+    statusBox.textContent =
+      "VERIFICATION PASSED: 243 matching ATTENTION transactions. " +
+      "239 reported exact matches; 4 indirect evidence cases. " +
+      "Existing audit entries: " + alreadyRecorded + ". " +
+      "No records modified.";
+
+    console.log(
+      "HHA ATTENTION reconciliation verification passed.",
+      {
+        total: 243,
+        exactReported: 239,
+        indirect: 4,
+        existingAuditEntries: alreadyRecorded
+      }
+    );
+
+  } catch (error) {
+
+    statusBox.textContent =
+      "VERIFICATION FAILED: " + error.message;
+
+    console.error(
+      "ATTENTION reconciliation verification:",
+      error
+    );
+
+  }
+}
+
+async function loadAttentionReconciliationManifest(event) {
+
+  const statusBox =
+    document.getElementById("attentionReconciliationStatus");
+
+  attentionReconciliationManifest = null;
+attentionReconciliationVerified = false;
+  
+  const file =
+    event.target.files && event.target.files[0];
+
+  if (!file) {
+    statusBox.textContent = "No reconciliation manifest selected.";
+    return;
+  }
+
+  try {
+
+    const content = await file.text();
+    const manifest = JSON.parse(content);
+
+    // Store in memory only. No IndexedDB writes.
+    attentionReconciliationManifest = manifest;
+
+    statusBox.textContent =
+      "Manifest loaded. Awaiting read-only verification.";
+
+  } catch (error) {
+
+    attentionReconciliationManifest = null;
+
+    statusBox.textContent =
+      "Invalid JSON file. No changes made.";
+
+    console.error("Manifest loading error:", error);
+  }
+}
+
+  // ====================================================
+// ATTENTION RESOLUTION AUDIT — READ ONLY
+// ====================================================
+
+function getAllAttentionResolutions() {
+
+  return new Promise(function(resolve, reject) {
+
+    if (!db) {
+      reject(
+        new Error("Scanner database is unavailable.")
+      );
+      return;
+    }
+
+    const tx = db.transaction(
+      ATTENTION_RESOLUTION_STORE,
+      "readonly"
+    );
+
+    const request = tx
+      .objectStore(ATTENTION_RESOLUTION_STORE)
+      .getAll();
+
+    request.onsuccess = function() {
+      resolve(request.result || []);
+    };
+
+    request.onerror = function() {
+      reject(
+        request.error ||
+        new Error("Unable to read attention resolutions.")
+      );
+    };
+
+  });
+
+}
 
 
   async function getOldestUnresolvedTransaction() {
@@ -2676,16 +3042,38 @@ const synced =
       ).length;
 
 
-    const attention =
-  records.filter(
-    function(record) {
+    /*
+ * ACTIVE ATTENTION COUNT
+ *
+ * Exclude transactions with an approved
+ * resolution audit entry.
+ *
+ * Original scanner transactions remain unchanged.
+ */
 
-      return (
-        record.status ===
-        "ATTENTION"
-      );
-    }
-  ).length;
+const resolutions =
+  await getAllAttentionResolutions();
+
+const resolvedIds =
+  new Set(
+    resolutions
+      .filter(function(resolution) {
+        return resolution.resolutionStatus === "RESOLVED";
+      })
+      .map(function(resolution) {
+        return String(resolution.transactionId);
+      })
+  );
+
+const attention =
+  records.filter(function(record) {
+
+    return (
+      record.status === "ATTENTION" &&
+      !resolvedIds.has(String(record.transactionId))
+    );
+
+  }).length;
 
     document
       .getElementById(
@@ -3514,8 +3902,33 @@ async function toggleRegistryDetails() {
       await getAllLocalTransactions();
 
 
+    /*
+ * Load approved historical resolutions.
+ * Original scanner transactions remain unchanged.
+ */
+
+const attentionResolutions =
+  await getAllAttentionResolutions();
+
+const resolvedAttentionIds =
+  new Set(
+    attentionResolutions
+      .filter(function(resolution) {
+        return resolution.resolutionStatus === "RESOLVED";
+      })
+      .map(function(resolution) {
+        return String(resolution.transactionId);
+      })
+  );
+
     const filteredRecords = records.filter(function(record) {
       if (registryCategoryFilter === "ALL") return true;
+      if (registryCategoryFilter === "ATTENTION") {
+  return (
+    record.status === "ATTENTION" &&
+    !resolvedAttentionIds.has(String(record.transactionId))
+  );
+}
       if (registryCategoryFilter === "PENDING") return ["PENDING", "VERIFYING", "BUSY"].includes(record.status);
       if (registryCategoryFilter === "SYNCED") {
         if (record.status !== "SYNCED") return false;
@@ -3803,14 +4216,21 @@ async function exportAttendanceRegistryBackup() {
       return;
     }
 
-    const backup = {
-      school: "Hamd House Academy",
-      backupType: "Attendance Scanner Registry",
-      exportedAt: new Date().toISOString(),
-      database: DB_NAME,
-      totalTransactions: records.length,
-      transactions: records
-    };
+    const resolutions =
+  await getAllAttentionResolutions();
+
+const backup = {
+  school: "Hamd House Academy",
+  backupType: "Attendance Scanner Registry and Resolution Audit",
+  exportedAt: new Date().toISOString(),
+  database: DB_NAME,
+
+  totalTransactions: records.length,
+  transactions: records,
+
+  totalAttentionResolutions: resolutions.length,
+  attentionResolutions: resolutions
+};
 
     const json =
       JSON.stringify(backup, null, 2);
