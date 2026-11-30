@@ -337,8 +337,8 @@
     <h1>HAMD HOUSE ACADEMY</h1>
     <p>Student & Staff Attendance</p>
     <div class="version">
-      Reliable Scanner v2.9 — Synchronisation & Shutdown Safety
-    </div>
+  Reliable Scanner v3.0 — Adaptive Synchronisation & Transaction Recovery
+</div>
   </div>
 
   <div
@@ -721,6 +721,28 @@ const VERIFY_ATTEMPTS =
   const RETRY_INTERVAL_MS =
   30000;
 
+  /*
+ * ====================================================
+ * PROGRESSIVE PROCESSING VERIFICATION — V1.0
+ * ====================================================
+ *
+ * Reduce repeated status requests for transactions
+ * already confirmed as PROCESSING by the backend.
+ *
+ * Verification scheduling is stored within the
+ * existing IndexedDB transaction record.
+ *
+ * No database migration is required.
+ */
+
+const PROCESSING_VERIFICATION_INTERVALS_MS =
+  Object.freeze([
+    15000,
+    30000,
+    60000,
+    120000,
+    300000
+  ]);
 
   /*
    * The same physical QR cannot start another
@@ -2358,13 +2380,32 @@ synchronisePendingTransactions();
     }
 
 
+       /*
+     * Only unresolved transactions are eligible
+     * for background processing.
+     */
+
     if (
-      transaction.status ===
-        "SYNCED" ||
-      transaction.status ===
-        "REJECTED" ||
-      transaction.status ===
-        "ATTENTION"
+      ![
+        "PENDING",
+        "VERIFYING",
+        "BUSY"
+      ].includes(transaction.status)
+    ) {
+
+      return;
+    }
+
+
+    /*
+     * Enforce the persistent verification schedule
+     * even if this function is called directly.
+     */
+
+    if (
+      isProcessingVerificationDeferredV10(
+        transaction
+      )
     ) {
 
       return;
@@ -2471,6 +2512,42 @@ if (!isFirstAttempt) {
     knownStatus.transactionId ===
       transaction.transactionId &&
     !knownStatus.communicationUncertain;
+
+    /*
+   * A previously confirmed PROCESSING transaction
+   * must remain verification-only, even if a later
+   * status request unexpectedly returns NOT_FOUND.
+   */
+
+  const previouslyConfirmedProcessing =
+    transaction.backendResult &&
+    transaction.backendResult.status === "PROCESSING" &&
+    transaction.backendResult.transactionFound === true &&
+    transaction.backendResult.transactionId ===
+      transaction.transactionId;
+
+
+    /*
+   * Once the backend has confirmed PROCESSING,
+   * preserve progressive verification even when
+   * subsequent status requests are inconclusive.
+   */
+
+  if (previouslyConfirmedProcessing) {
+
+    await deferProcessingVerificationV10(
+      transaction,
+      transaction.backendResult
+    );
+
+    return;
+  }
+
+
+  /*
+   * Transactions not yet confirmed by the backend
+   * retain the standard verification procedure.
+   */
 
   if (!confirmedNotFound) {
 
@@ -2765,6 +2842,136 @@ if (!isFirstAttempt) {
     );
   }
 
+  // ====================================================
+// PROGRESSIVE PROCESSING VERIFICATION HELPERS V1.0
+// ====================================================
+
+function isProcessingVerificationDeferredV10(
+  transaction
+) {
+
+  if (!transaction) {
+    return false;
+  }
+
+
+  const nextVerificationAtMs =
+    Number(
+      transaction.nextVerificationAtMs || 0
+    );
+
+
+  return (
+    Number.isFinite(nextVerificationAtMs) &&
+    nextVerificationAtMs > Date.now()
+  );
+}
+
+
+async function deferProcessingVerificationV10(
+  transaction,
+  result
+) {
+
+  // Only defer when the backend has confirmed
+  // PROCESSING for this exact transaction.
+
+  if (
+    !transaction ||
+    !result ||
+    result.communicationUncertain ||
+    result.status !== "PROCESSING" ||
+    result.transactionFound !== true ||
+    result.transactionId !==
+      transaction.transactionId
+  ) {
+
+    return false;
+  }
+
+
+  const previousCount =
+    Number(
+      transaction.processingVerificationCount || 0
+    );
+
+
+  const verificationCount =
+    (
+      Number.isSafeInteger(previousCount) &&
+      previousCount >= 0
+        ? Math.min(
+            previousCount,
+            PROCESSING_VERIFICATION_INTERVALS_MS.length
+          )
+        : 0
+    ) + 1;
+
+
+  const intervalIndex =
+    Math.min(
+      verificationCount - 1,
+      PROCESSING_VERIFICATION_INTERVALS_MS.length - 1
+    );
+
+
+  const verificationDelayMs =
+    PROCESSING_VERIFICATION_INTERVALS_MS[
+      intervalIndex
+    ];
+
+
+  const nowMs =
+    Date.now();
+
+
+  transaction.status =
+    "VERIFYING";
+
+
+  transaction.backendResult =
+    result;
+
+
+  transaction.processingVerificationCount =
+    verificationCount;
+
+
+  transaction.nextVerificationAtMs =
+    nowMs + verificationDelayMs;
+
+
+  transaction.updatedAt =
+    new Date(nowMs).toISOString();
+
+
+  await saveLocalTransaction(
+    transaction
+  );
+
+
+  console.log(
+    "HHA PROCESSING verification deferred.",
+    {
+      transactionId:
+        transaction.transactionId,
+
+      verificationCount:
+        verificationCount,
+
+      delaySeconds:
+        verificationDelayMs / 1000,
+
+      nextVerificationAt:
+        new Date(
+          transaction.nextVerificationAtMs
+        ).toISOString()
+    }
+  );
+
+
+  return true;
+}
 
   // ====================================================
   // APPLY BACKEND STATUS
@@ -2981,8 +3188,27 @@ return true;
     }
 
 
+        /*
+     * PROCESSING
+     *
+     * The backend has registered this transaction
+     * but has not yet confirmed its final outcome.
+     *
+     * Schedule the next verification without
+     * immediately issuing additional requests.
+     */
+
+    if (result.status === "PROCESSING") {
+
+      return await deferProcessingVerificationV10(
+        transaction,
+        result
+      );
+    }
+
+
     /*
-     * BUSY / NOT_FOUND / PROCESSING /
+     * BUSY / NOT_FOUND /
      * communication failure remain unresolved.
      */
 
@@ -3026,6 +3252,36 @@ return true;
 
 
       /*
+       * Never verify a resolved or archived transaction.
+       */
+
+      if (
+        ![
+          "PENDING",
+          "VERIFYING",
+          "BUSY"
+        ].includes(transaction.status)
+      ) {
+
+        return;
+      }
+
+
+      /*
+       * Respect the persistent verification schedule.
+       */
+
+      if (
+        isProcessingVerificationDeferredV10(
+          transaction
+        )
+      ) {
+
+        return;
+      }
+
+
+      /*
  * Verification is a background operation.
  *
  * Do not display "VERIFYING ATTENDANCE" on the
@@ -3033,14 +3289,10 @@ return true;
  * must not interrupt capture of the next person.
  */
 
-await updateRegistryCounts();
-
-
       const statusResult =
         await requestTransactionStatus(
           transactionId
         );
-
 
       if (
         await applyBackendStatus(
@@ -3067,7 +3319,38 @@ await updateRegistryCounts();
       );
 
 
-    if (!transaction) {
+        if (!transaction) {
+      return;
+    }
+
+
+    /*
+     * Never overwrite a resolved or archived
+     * transaction with PENDING.
+     */
+
+    if (
+      ![
+        "PENDING",
+        "VERIFYING",
+        "BUSY"
+      ].includes(transaction.status)
+    ) {
+
+      return;
+    }
+
+
+    /*
+     * Preserve an existing verification schedule.
+     */
+
+    if (
+      isProcessingVerificationDeferredV10(
+        transaction
+      )
+    ) {
+
       return;
     }
 
@@ -3221,6 +3504,34 @@ if (
   continue;
 }
 
+
+/*
+ * Respect the persistent verification waiting period.
+ *
+ * Defer this transaction without preventing unrelated
+ * students and staff from synchronising.
+ *
+ * Preserve capture order for transactions belonging
+ * to the same QR token.
+ */
+
+if (
+  isProcessingVerificationDeferredV10(
+    current
+  )
+) {
+
+  if (currentToken) {
+
+    deferredTokens.add(
+      currentToken
+    );
+  }
+
+  continue;
+}
+
+
 await processLocalTransaction(
   current.transactionId
 );
@@ -3248,18 +3559,14 @@ if (
 }
 
 
-  /*
-   * Whether this transaction resolved or returned
-   * to PENDING, move on to the next transaction from
-   * this snapshot.
+    /*
+   * Continue to the next transaction.
    *
-   * Any unresolved transaction will be eligible again
-   * on a later worker pass.
+   * Transaction-level handlers refresh the registry
+   * when required. A final registry refresh is also
+   * performed when the queue worker finishes.
    */
-
-  await updateRegistryCounts();
 }
-
 
   } catch (
     error
@@ -3349,16 +3656,15 @@ await updateRegistryCounts();
 ) {
 
   /*
-   * Resolution belongs to the background queue.
+   * Registry counters have already been refreshed
+   * by applyBackendStatus() after the resolved
+   * transaction was safely saved to IndexedDB.
    *
-   * Never change scanLocked here. A different QR may
-   * already be committing to IndexedDB.
+   * No additional registry refresh is required.
    *
-   * Never clear activeTransactionId here for the same
-   * reason: it may belong to a newer capture.
+   * Never modify scanLocked or activeTransactionId
+   * because they may belong to a newer capture.
    */
-
-  updateRegistryCounts();
 }
 
 
