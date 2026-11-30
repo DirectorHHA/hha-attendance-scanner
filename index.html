@@ -305,6 +305,27 @@
     .registry-filter:focus-visible { outline:3px solid #7c2f39; outline-offset:2px; }
     .registry-filter.active { border:2px solid #7c2f39; background:#f9f0f1; }
     .archive-button { display:block; width:100%; margin-top:12px; padding:12px; background:#737373; color:white; border:0; border-radius:6px; font-weight:bold; cursor:pointer; }
+  .sync-shutdown-warning {
+  margin: 12px 20px;
+  padding: 15px;
+  border: 2px solid #a93333;
+  border-radius: 8px;
+  background: #fdecec;
+  color: #a93333;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.sync-shutdown-warning strong {
+  display: block;
+  font-size: 17px;
+  margin-bottom: 6px;
+}
+
+.sync-shutdown-warning[hidden] {
+  display: none;
+}
   </style>
 </head>
 
@@ -316,7 +337,7 @@
     <h1>HAMD HOUSE ACADEMY</h1>
     <p>Student & Staff Attendance</p>
     <div class="version">
-      Reliable Scanner v2.8 — Registry Filters & Historical Archive
+      Reliable Scanner v2.9 — Synchronisation & Shutdown Safety
     </div>
   </div>
 
@@ -327,6 +348,20 @@
     ● ONLINE
   </div>
 
+<div
+  id="syncShutdownWarning"
+  class="sync-shutdown-warning"
+  role="status"
+  hidden
+>
+  <strong>DO NOT SWITCH OFF THIS DEVICE</strong>
+
+  <div id="syncShutdownWarningMessage"></div>
+
+  Keep the scanner open and connected to
+  the internet until PENDING reaches ZERO.
+</div>
+  
   <div class="section">
 
     <label for="scannerDevice">
@@ -541,7 +576,39 @@
     >
       Local scan registry starting…
     </div>
+<button
+  type="button"
+  id="shutdownClearanceButton"
+  onclick="checkScannerShutdownClearance()"
+  style="
+    display:block;
+    width:100%;
+    margin-top:15px;
+    padding:14px;
+    background:#7c2f39;
+    color:#ffffff;
+    border:0;
+    border-radius:6px;
+    font-weight:bold;
+    cursor:pointer;
+  "
+>
+  CHECK END-OF-DAY CLEARANCE
+</button>
 
+<div
+  id="shutdownClearanceResult"
+  role="status"
+  style="
+    display:none;
+    margin-top:12px;
+    padding:14px;
+    border-radius:6px;
+    text-align:center;
+    font-size:13px;
+    line-height:1.5;
+  "
+></div>
 <div style="text-align:center; margin-top:12px;">
   <button
     type="button"
@@ -640,15 +707,15 @@ const ATTENTION_RESOLUTION_STORE =
 
 
   const INITIAL_RESPONSE_TIMEOUT_MS =
-    15000;
+    30000;
 
 
   const VERIFY_INTERVAL_MS =
-    5000;
+  3000;
 
 
-  const VERIFY_ATTEMPTS =
-    6;
+const VERIFY_ATTEMPTS =
+  2;
 
 
   const RETRY_INTERVAL_MS =
@@ -705,7 +772,18 @@ let latestCaptureTransactionId =
 let syncWorkerRunning =
   false;
 
+  let syncWorkerFollowUpRequested =
+  false;
 
+  let scannerWakeLock =
+  null;
+
+let scannerWakeLockRequestRunning =
+  false;
+
+let scannerPendingCount =
+  0;
+  
 let scanner =
   null;
   /*
@@ -762,7 +840,49 @@ const CAMERA_REPEAT_BLOCK_MS =
       updateNetworkStatus
     );
 
+/*
+ * AUTOMATIC SYNCHRONISATION RECOVERY
+ *
+ * Resume pending attendance synchronisation
+ * when the scanner page becomes visible again.
+ */
 
+document.addEventListener(
+  "visibilitychange",
+  function() {
+
+   manageScannerWakeLock();
+
+if (
+  document.visibilityState !== "visible"
+) {
+  return;
+}
+
+    updateNetworkStatus();
+
+    if (!db) {
+      return;
+    }
+
+    updateRegistryCounts().catch(
+      function(error) {
+
+        console.error(
+          "Registry recovery refresh error:",
+          error
+        );
+      }
+    );
+
+    if (navigator.onLine) {
+
+      synchronisePendingTransactions();
+
+    }
+  }
+);
+    
     try {
 
       db =
@@ -1010,7 +1130,7 @@ if (
   function saveLocalTransaction(
     transaction
   ) {
-
+invalidateScannerShutdownClearance();
     return new Promise(
       function(
         resolve,
@@ -1545,6 +1665,7 @@ async function executeAttentionReconciliation() {
     return;
   }
   attentionReconciliationRunning = true;
+  invalidateScannerShutdownClearance();
   attentionReconciliationVerified = false; // one-time approval
   try {
     const count = await writeAttentionResolutionAuditAtomically(attentionReconciliationManifest);
@@ -1906,7 +2027,7 @@ async function getUnresolvedTransactionQueue() {
     scanLocked =
       true;
 
-
+invalidateScannerShutdownClearance();
     try {
 
       const recent =
@@ -2264,9 +2385,6 @@ synchronisePendingTransactions();
       );
 
 
-      await updateRegistryCounts();
-
-
       /*
  * The transaction remains safely stored locally.
  * Do not take over the scanner UI simply because
@@ -2276,15 +2394,21 @@ synchronisePendingTransactions();
 
 await updateRegistryCounts();
 
-
-      return;
+return;
     }
 
 
-    transaction.attempts =
-      Number(
-        transaction.attempts || 0
-      ) + 1;
+    const isFirstAttempt =
+  transaction.attempts === 0 &&
+  transaction.status === "PENDING" &&
+  transaction.lastAttemptAt === "" &&
+  transaction.backendResult === null;
+
+
+transaction.attempts =
+  Number(
+    transaction.attempts || 0
+  ) + 1;
 
 
     transaction.lastAttemptAt =
@@ -2304,9 +2428,6 @@ await updateRegistryCounts();
     );
 
 
-    await updateRegistryCounts();
-
-
     /*
  * Synchronisation happens in the background.
  *
@@ -2319,26 +2440,47 @@ await updateRegistryCounts();
 
 
     /*
-     * First check whether this transaction already
-     * completed during an earlier attempt.
-     */
+ * Previously attempted transactions must be
+ * checked against the backend before resubmission.
+ *
+ * Genuinely new transactions can proceed directly
+ * to submission using their original transaction ID.
+ */
 
-    const knownStatus =
-      await requestTransactionStatus(
-        transaction.transactionId
-      );
+if (!isFirstAttempt) {
 
+  const knownStatus =
+    await requestTransactionStatus(
+      transaction.transactionId
+    );
 
-    if (
-      await applyBackendStatus(
-        transaction,
-        knownStatus
-      )
-    ) {
+  if (
+    await applyBackendStatus(
+      transaction,
+      knownStatus
+    )
+  ) {
 
-      return;
-    }
+    return;
+  }
 
+  const confirmedNotFound =
+    knownStatus &&
+    knownStatus.status === "NOT_FOUND" &&
+    knownStatus.transactionFound === false &&
+    knownStatus.transactionId ===
+      transaction.transactionId &&
+    !knownStatus.communicationUncertain;
+
+  if (!confirmedNotFound) {
+
+    await verifyTransactionUntilResolved(
+      transaction.transactionId
+    );
+
+    return;
+  }
+}
 
     /*
      * Not found means the backend has not seen it.
@@ -2633,7 +2775,33 @@ await updateRegistryCounts();
     result
   ) {
 
-    if (!result) {
+    if (
+      !result ||
+      result.communicationUncertain
+    ) {
+      return false;
+    }
+
+    const terminalStatuses = [
+      "COMPLETED",
+      "REJECTED",
+      "UNKNOWN"
+    ];
+
+    if (
+      terminalStatuses.includes(result.status) &&
+      result.transactionId !== transaction.transactionId
+    ) {
+
+      console.error(
+        "Backend transaction identity mismatch.",
+        {
+          expected: transaction.transactionId,
+          received: result.transactionId,
+          status: result.status
+        }
+      );
+
       return false;
     }
 
@@ -2941,21 +3109,28 @@ await updateRegistryCounts();
    */
 
   if (syncWorkerRunning) {
-    return;
-  }
 
-
-  if (
-    !db ||
-    !navigator.onLine
-  ) {
-
-    return;
-  }
-
-
-  syncWorkerRunning =
+  syncWorkerFollowUpRequested =
     true;
+
+  return;
+}
+
+
+ if (
+    !db ||
+    !navigator.onLine ||
+    attentionReconciliationRunning
+) {
+
+    return;
+}
+
+ syncWorkerRunning =
+  true;
+
+syncWorkerFollowUpRequested =
+  false;
 
 
   try {
@@ -2975,6 +3150,8 @@ await updateRegistryCounts();
 const queue =
   await getUnresolvedTransactionQueue();
 
+    const deferredTokens =
+  new Set();
 
 for (
   let index = 0;
@@ -3031,9 +3208,44 @@ for (
    * replacement transaction.
    */
 
-  await processLocalTransaction(
+  const currentToken =
+  String(
+    current.token || ""
+  ).trim();
+
+if (
+  currentToken &&
+  deferredTokens.has(currentToken)
+) {
+
+  continue;
+}
+
+await processLocalTransaction(
+  current.transactionId
+);
+
+const updatedTransaction =
+  await getLocalTransaction(
     current.transactionId
   );
+
+if (
+  currentToken &&
+  (
+    !updatedTransaction ||
+    [
+      "PENDING",
+      "VERIFYING",
+      "BUSY"
+    ].includes(updatedTransaction.status)
+  )
+) {
+
+  deferredTokens.add(
+    currentToken
+  );
+}
 
 
   /*
@@ -3072,12 +3284,38 @@ await updateRegistryCounts();
 
   } finally {
 
+  try {
+
+    await updateRegistryCounts();
+
+  } finally {
+
+    const followUpRequired =
+      syncWorkerFollowUpRequested;
+
+    syncWorkerFollowUpRequested =
+      false;
+
     syncWorkerRunning =
       false;
 
 
-    await updateRegistryCounts();
+    if (
+      followUpRequired &&
+      navigator.onLine
+    ) {
+
+      setTimeout(
+        function() {
+
+          synchronisePendingTransactions();
+
+        },
+               1000
+      );
+    }
   }
+}
 }
 
   function scheduleRetryLoop() {
@@ -3199,12 +3437,208 @@ await updateRegistryCounts();
     );
   }
 
+  let scannerClearanceRevision = 0;
+
+function invalidateScannerShutdownClearance() {
+
+  scannerClearanceRevision++;
+
+  const result =
+    document.getElementById(
+      "shutdownClearanceResult"
+    );
+
+  if (result) {
+
+    result.style.display = "none";
+
+    result.textContent = "";
+  }
+}
+  async function checkScannerShutdownClearance() {
+
+  const button =
+    document.getElementById(
+      "shutdownClearanceButton"
+    );
+
+  const result =
+    document.getElementById(
+      "shutdownClearanceResult"
+    );
+
+  button.disabled = true;
+    const clearanceRevision =
+  scannerClearanceRevision;
+
+  result.style.display = "block";
+
+  function showClearance(
+    background,
+    colour,
+    message
+  ) {
+
+    if (
+  clearanceRevision !== scannerClearanceRevision
+) {
+  return;
+}
+    result.style.background = background;
+
+    result.style.color = colour;
+
+    result.style.border =
+      "1px solid " + colour;
+
+    result.textContent = message;
+  }
+
+  showClearance(
+    "#eef3fb",
+    "#315b87",
+    "Checking scanner registry..."
+  );
+
+  try {
+
+    if (!db) {
+
+      throw new Error(
+        "Scanner registry unavailable."
+      );
+    }
+
+    const records =
+      await getAllLocalTransactions();
+
+    const resolutions =
+      await getAllAttentionResolutions();
+
+    const resolvedIds =
+      new Set(
+        resolutions
+          .filter(function(record) {
+
+            return record.resolutionStatus ===
+              "RESOLVED";
+
+          })
+          .map(function(record) {
+
+            return String(record.transactionId);
+
+          })
+      );
+
+    const pending =
+      records.filter(function(record) {
+
+        return [
+          "PENDING",
+          "VERIFYING",
+          "BUSY"
+        ].includes(record.status);
+
+      }).length;
+
+    const attention =
+      records.filter(function(record) {
+
+        return (
+          record.status === "ATTENTION" &&
+          !resolvedIds.has(
+            String(record.transactionId)
+          )
+        );
+
+      }).length;
+
+    if (
+      pending > 0 ||
+      scanLocked ||
+      syncWorkerRunning ||
+      attentionReconciliationRunning
+    ) {
+
+      showClearance(
+        "#fdecec",
+        "#a93333",
+        "NOT CLEARED FOR SHUTDOWN. " +
+        pending +
+        " pending scan(s). " +
+        "Keep the scanner open and connected. " +
+        "Wait for all processing to finish, " +
+        "then check clearance again."
+      );
+
+      return;
+    }
+
+    if (!navigator.onLine) {
+
+      showClearance(
+        "#fff4e5",
+        "#8a5200",
+        "CLEARANCE NOT CONFIRMED. " +
+        "Reconnect to the internet and " +
+        "check clearance again."
+      );
+
+      return;
+    }
+
+    if (attention > 0) {
+
+      showClearance(
+        "#fff4e5",
+        "#8a5200",
+        "SYNCHRONISATION COMPLETE. " +
+        "Zero pending scans. " +
+        attention +
+        " unresolved ATTENTION scan(s). " +
+        "Report the Attention count to " +
+        "the administrator before shutdown."
+      );
+
+      return;
+    }
+
+    showClearance(
+      "#eef7ef",
+      "#2f6638",
+      "SCANNER CLEARED FOR SHUTDOWN. " +
+      "Zero pending scans. " +
+      "Zero unresolved Attention scans. " +
+      "No active processing detected."
+    );
+
+  } catch (error) {
+
+    console.error(
+      "Shutdown clearance error:",
+      error
+    );
+
+    showClearance(
+      "#fdecec",
+      "#a93333",
+      "CLEARANCE FAILED. " +
+      "The scanner registry could not " +
+      "be verified. Contact the administrator."
+    );
+
+  } finally {
+
+    button.disabled = false;
+  }
+}
 
   // ====================================================
   // REGISTRY COUNTS
   // ====================================================
 
-  async function updateRegistryCounts() {
+ async function updateRegistryCounts() {
 
     if (!db) {
       return;
@@ -3215,7 +3649,7 @@ await updateRegistryCounts();
       await getAllLocalTransactions();
 
 
-const todayLagos =
+const lagosDateFormatter =
   new Intl.DateTimeFormat(
     "en-CA",
     {
@@ -3224,7 +3658,10 @@ const todayLagos =
       month: "2-digit",
       day: "2-digit"
     }
-  ).format(new Date());
+  );
+
+const todayLagos =
+  lagosDateFormatter.format(new Date());
 
 const synced =
   records.filter(
@@ -3242,15 +3679,9 @@ const synced =
       }
 
       const capturedDateLagos =
-        new Intl.DateTimeFormat(
-          "en-CA",
-          {
-            timeZone: "Africa/Lagos",
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit"
-          }
-        ).format(new Date(capturedAtMs));
+  lagosDateFormatter.format(
+    new Date(capturedAtMs)
+  );
 
       return capturedDateLagos === todayLagos;
     }
@@ -3271,7 +3702,42 @@ const synced =
           );
         }
       ).length;
+    scannerPendingCount =
+  pending;
 
+manageScannerWakeLock();
+    
+const pendingRecords =
+  records.filter(function(record) {
+
+    return [
+      "PENDING",
+      "VERIFYING",
+      "BUSY"
+    ].includes(record.status);
+
+  });
+
+const validPendingTimes =
+  pendingRecords
+    .map(function(record) {
+
+      return Number(
+        record.capturedAtMs || 0
+      );
+
+    })
+    .filter(function(value) {
+
+      return Number.isFinite(value) &&
+        value > 0;
+
+    });
+
+const oldestPendingMs =
+  validPendingTimes.length
+    ? Math.min(...validPendingTimes)
+    : 0;
 
     /*
  * ACTIVE ATTENTION COUNT
@@ -3329,7 +3795,70 @@ const attention =
       .textContent =
       attention;
 
+const shutdownWarning =
+  document.getElementById(
+    "syncShutdownWarning"
+  );
 
+const shutdownWarningMessage =
+  document.getElementById(
+    "syncShutdownWarningMessage"
+  );
+
+if (
+  shutdownWarning &&
+  shutdownWarningMessage
+) {
+
+  shutdownWarning.hidden =
+    pending === 0;
+
+  if (pending > 0) {
+
+    let warningText =
+      pending +
+      (pending === 1 ? " scan is" : " scans are") +
+      " awaiting server confirmation.";
+
+    if (oldestPendingMs > 0) {
+
+      const ageMinutes =
+        Math.max(
+          0,
+          Math.floor(
+            (Date.now() - oldestPendingMs) /
+            60000
+          )
+        );
+
+      const hours =
+        Math.floor(ageMinutes / 60);
+
+      const minutes =
+        ageMinutes % 60;
+
+      const ageText =
+        hours > 0
+          ? hours + "h " + minutes + "m"
+          : ageMinutes > 0
+            ? ageMinutes + " minute(s)"
+            : "Less than 1 minute";
+
+      warningText +=
+        " Oldest pending scan: " +
+        ageText + ".";
+    }
+
+    shutdownWarningMessage.textContent =
+      warningText;
+
+  } else {
+
+    shutdownWarningMessage.textContent =
+      "";
+  }
+}
+    
     const message =
       document.getElementById(
         "syncMessage"
@@ -3893,13 +4422,113 @@ navigator.onLine
     );
   }
 
+/*
+ * SCREEN WAKE LOCK
+ *
+ * Keep the scanner screen awake while attendance
+ * transactions are awaiting synchronisation.
+ */
 
+async function manageScannerWakeLock() {
+
+  if (!("wakeLock" in navigator)) {
+    return;
+  }
+
+  const shouldKeepAwake =
+    scannerPendingCount > 0 &&
+    document.visibilityState === "visible";
+
+  if (!shouldKeepAwake) {
+
+    if (scannerWakeLock) {
+
+      const existingLock =
+        scannerWakeLock;
+
+      scannerWakeLock =
+        null;
+
+      try {
+
+        await existingLock.release();
+
+      } catch (error) {
+
+        console.warn(
+          "Wake lock release:",
+          error
+        );
+      }
+    }
+
+    return;
+  }
+
+  if (
+    scannerWakeLock ||
+    scannerWakeLockRequestRunning
+  ) {
+    return;
+  }
+
+  scannerWakeLockRequestRunning =
+    true;
+
+  try {
+
+    const acquiredLock =
+      await navigator.wakeLock.request(
+        "screen"
+      );
+
+    if (
+      scannerPendingCount === 0 ||
+      document.visibilityState !== "visible"
+    ) {
+
+      await acquiredLock.release();
+
+      return;
+    }
+
+    scannerWakeLock =
+      acquiredLock;
+
+    acquiredLock.addEventListener(
+      "release",
+      function() {
+
+        if (
+          scannerWakeLock === acquiredLock
+        ) {
+
+          scannerWakeLock =
+            null;
+        }
+      }
+    );
+
+  } catch (error) {
+
+    console.warn(
+      "Screen wake lock unavailable:",
+      error
+    );
+
+  } finally {
+
+    scannerWakeLockRequestRunning =
+      false;
+  }
+}
+  
   // ====================================================
   // NETWORK
   // ====================================================
 
   function updateNetworkStatus() {
-
+invalidateScannerShutdownClearance();
     const bar =
       document.getElementById(
         "networkBar"
@@ -4030,6 +4659,7 @@ navigator.onLine
 // Archive ONLY the thirteen unresolved transactions from 13–14 October 2026.
 // The records remain in IndexedDB and in all future scanner backups.
 async function archiveHistoricalPendingScans() {
+  invalidateScannerShutdownClearance();
   if (!db) { alert("Scanner registry is unavailable."); return; }
   if (syncWorkerRunning) { alert("Please wait for synchronisation to finish."); return; }
   const start = Date.parse("2026-10-12T23:00:00Z"); // 13 Oct 00:00 Lagos
