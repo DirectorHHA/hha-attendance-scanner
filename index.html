@@ -494,7 +494,9 @@
 </button>
  <button type="button" onclick="executeAttentionReconciliation()"
  style="display:block;width:100%;margin-top:10px;padding:12px;background:#737373;color:white;border:0;border-radius:6px;font-weight:bold;cursor:pointer;">
- RECONCILE 243 VERIFIED ATTENTION SCANS
+
+   RECONCILE 278 VERIFIED HISTORICAL RECOVERIES
+   
  </button>
   
   <div
@@ -1355,171 +1357,208 @@ function isAttentionReconciliationSafeToRun() {
 
 // Reconciliation is disabled until the final
 // audit-writing function has been reviewed and approved.
-const ATTENTION_RECONCILIATION_ENABLED = true;
+const ATTENTION_RECONCILIATION_ENABLED = false;
+
+  const HISTORICAL_RECOVERY_RECONCILIATION_V10 =
+  Object.freeze({
+
+    version: "1.0",
+
+    expectedCount: 278,
+
+    classification:
+      "VERIFIED_HISTORICAL_DEPARTURE",
+
+    expectedLocalStatus:
+      "ATTENTION",
+
+    expectedLocalBackendStatus:
+      "UNKNOWN",
+
+    expectedServerStatus:
+      "COMPLETED",
+
+    scannerDevice:
+      "Gate Scanner 1",
+
+    preserveOriginalScans: true,
+
+    preserveExistingAudits: true,
+
+    allowAttendanceResubmission: false
+
+  });
   // ====================================================
 // HISTORICAL ATTENTION RECONCILIATION
 // READ-ONLY MANIFEST VERIFICATION
 // ====================================================
 
+
 async function verifyAttentionReconciliationManifest() {
 
   const statusBox =
-    document.getElementById("attentionReconciliationStatus");
+    document.getElementById(
+      "attentionReconciliationStatus"
+    );
 
-  // Cancel previous approval before starting verification.
-attentionReconciliationVerified = false;
-  
+  attentionReconciliationVerified = false;
+
   try {
 
+    const config =
+      HISTORICAL_RECOVERY_RECONCILIATION_V10;
+
     if (!db) {
-      throw new Error("Scanner database unavailable.");
+      throw new Error(
+        "Scanner database unavailable."
+      );
     }
 
-    // Do not verify while attendance synchronisation is running.
-if (syncWorkerRunning) {
-  throw new Error(
-    "Attendance synchronisation is in progress. " +
-    "Please wait until it finishes and verify again."
-  );
-}
-    
-    const manifest = attentionReconciliationManifest;
+    if (
+      syncWorkerRunning ||
+      scanLocked ||
+      attentionReconciliationRunning
+    ) {
+      throw new Error(
+        "Scanner is busy. Please try again."
+      );
+    }
+
+    const manifest =
+      attentionReconciliationManifest;
+
+    const approvedFingerprint =
+      "eacc9509d76a8700149a0648d11c141fe7c07d059544531fa67c27c0a2dfe468";
+
+    // --------------------------------------------
+    // VALIDATE MANIFEST STRUCTURE
+    // --------------------------------------------
 
     if (
       !manifest ||
       manifest.school !== "Hamd House Academy" ||
       manifest.manifestType !==
-        "Historical Scanner ATTENTION Reconciliation" ||
-      manifest.expectedCount !== 243 ||
+        "Verified Historical Recovery Reconciliation" ||
+      manifest.version !== config.version ||
+      manifest.expectedCount !== config.expectedCount ||
+      manifest.fingerprint !== approvedFingerprint ||
       !Array.isArray(manifest.entries) ||
-      manifest.entries.length !== 243
+      manifest.entries.length !== config.expectedCount
     ) {
-      throw new Error("Manifest structure or count is invalid.");
+      throw new Error(
+        "Invalid historical recovery manifest."
+      );
     }
 
-    // ====================================================
-// VERIFY ORIGINAL RECONCILIATION MANIFEST FINGERPRINT
-// ====================================================
+    const ids = new Set();
+    const recoveredRows = new Set();
 
-const manifestFingerprint =
-  "d80b486d9bf172876e0af3a504899f0db8c0320cae33db0707ff5239cc7da7b0";
+    // --------------------------------------------
+    // VALIDATE INDIVIDUAL MANIFEST ENTRIES
+    // --------------------------------------------
 
-const fingerprintContent = manifest.entries
-  .map(function(entry) {
-    return entry.transactionId + "|" + entry.classification;
-  })
-  .sort()
-  .join("\n");
+    for (const entry of manifest.entries) {
 
-const fingerprintBytes =
-  new TextEncoder().encode(fingerprintContent);
+      if (
+        !entry ||
+        typeof entry.transactionId !== "string" ||
+        !/^HHA-SCAN-\d+-[A-Z0-9]+$/.test(
+          entry.transactionId
+        ) ||
+        ids.has(entry.transactionId) ||
+        entry.classification !== config.classification ||
+        entry.expectedStatus !== config.expectedLocalStatus ||
+        entry.expectedBackendStatus !==
+          config.expectedLocalBackendStatus ||
+        entry.expectedServerStatus !==
+          config.expectedServerStatus ||
+        entry.scannerDevice !== config.scannerDevice ||
+        typeof entry.token !== "string" ||
+        !entry.token.trim() ||
+        typeof entry.capturedAt !== "string" ||
+        !Number.isFinite(Date.parse(entry.capturedAt)) ||
+        !Number.isInteger(entry.recoveredLogRow) ||
+        entry.recoveredLogRow < 2 ||
+        recoveredRows.has(entry.recoveredLogRow)
+      ) {
+        throw new Error(
+          "Invalid or duplicate recovery evidence."
+        );
+      }
 
-const fingerprintHash =
-  await crypto.subtle.digest("SHA-256", fingerprintBytes);
+      ids.add(entry.transactionId);
 
-const calculatedFingerprint =
-  Array.from(new Uint8Array(fingerprintHash))
-    .map(function(byte) {
-      return byte.toString(16).padStart(2, "0");
-    })
-    .join("");
+      recoveredRows.add(
+        entry.recoveredLogRow
+      );
+    }
 
-if (calculatedFingerprint !== manifestFingerprint) {
-  throw new Error(
-    "Manifest fingerprint mismatch. " +
-    "The uploaded file does not match the approved reconciliation manifest."
-  );
-}
+    // --------------------------------------------
+    // VERIFY APPROVED MANIFEST FINGERPRINT
+    // --------------------------------------------
 
-    const ids = manifest.entries.map(function(entry) {
-      return entry.transactionId;
-    });
+    const fingerprintContent =
+      manifest.entries
+        .map(function(entry) {
+
+          return [
+            entry.transactionId,
+            entry.classification,
+            entry.token,
+            entry.capturedAt,
+            entry.scannerDevice,
+            entry.recoveredLogRow
+          ].join("|");
+
+        })
+        .sort()
+        .join("\n");
+
+    const fingerprintHash =
+      await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(
+          fingerprintContent
+        )
+      );
+
+    const calculatedFingerprint =
+      Array.from(
+        new Uint8Array(fingerprintHash)
+      )
+      .map(function(byte) {
+        return byte
+          .toString(16)
+          .padStart(2, "0");
+      })
+      .join("");
 
     if (
-      ids.some(function(id) {
-        return typeof id !== "string" || !id;
-      }) ||
-      new Set(ids).size !== 243
+      calculatedFingerprint !== approvedFingerprint
     ) {
-      throw new Error("Invalid or duplicate transaction IDs.");
+      throw new Error(
+        "Approved manifest fingerprint mismatch."
+      );
     }
 
-    const exactCount = manifest.entries.filter(function(entry) {
-      return entry.classification ===
-        "EXACT_TRANSACTION_MATCH_REPORTED";
-    }).length;
+    // --------------------------------------------
+    // READ ORIGINAL SCANS AND EXISTING AUDITS
+    // --------------------------------------------
 
-    const indirectCount = manifest.entries.filter(function(entry) {
-      return entry.classification ===
-        "INDIRECT_ATTENDANCE_FOUND";
-    }).length;
+    const records =
+      await getAllLocalTransactions();
 
-    if (
-      exactCount !== 239 ||
-      indirectCount !== 4 ||
-      manifest.exactTransactionMatchesReported !== 239 ||
-      manifest.indirectAttendanceEvidenceReported !== 4
-    ) {
-      throw new Error("Reconciliation classifications do not match.");
-    }
-
-    const records = await getAllLocalTransactions();
-
-    // ====================================================
-// VERIFY COMPLETE ATTENTION TRANSACTION SET
-// ====================================================
-
-const currentAttentionIds = records
-  .filter(function(record) {
-    return record.status === "ATTENTION";
-  })
-  .map(function(record) {
-    return record.transactionId;
-  });
-
-const manifestIdSet = new Set(ids);
-
-if (
-  currentAttentionIds.length !== 243 ||
-  currentAttentionIds.some(function(id) {
-    return !manifestIdSet.has(id);
-  })
-) {
-  throw new Error(
-    "Scanner ATTENTION records do not exactly match " +
-    "the 243 historical transactions. No changes made."
-  );
-}
+    const resolutions =
+      await getAllAttentionResolutions();
 
     const recordMap = new Map(
       records.map(function(record) {
-        return [record.transactionId, record];
+        return [
+          record.transactionId,
+          record
+        ];
       })
     );
-
-    const invalid = manifest.entries.filter(function(entry) {
-
-      const record = recordMap.get(entry.transactionId);
-
-      return (
-        entry.expectedStatus !== "ATTENTION" ||
-        entry.expectedBackendStatus !== "UNKNOWN" ||
-        !record ||
-        record.status !== "ATTENTION" ||
-        !record.backendResult ||
-        record.backendResult.status !== "UNKNOWN"
-      );
-
-    });
-
-    if (invalid.length > 0) {
-      throw new Error(
-        invalid.length +
-        " transactions failed verification. No changes made."
-      );
-    }
-
-    const resolutions = await getAllAttentionResolutions();
 
     const existingIds = new Set(
       resolutions.map(function(item) {
@@ -1527,39 +1566,130 @@ if (
       })
     );
 
-    const alreadyRecorded = ids.filter(function(id) {
-      return existingIds.has(id);
-    }).length;
+    const resolvedIds = new Set(
+      resolutions
+        .filter(function(item) {
+          return item.resolutionStatus === "RESOLVED";
+        })
+        .map(function(item) {
+          return item.transactionId;
+        })
+    );
 
-    // Prevent duplicate reconciliation approvals.
-if (alreadyRecorded > 0) {
-  throw new Error(
-    alreadyRecorded +
-    " transactions already have reconciliation audit entries. " +
-    "No changes made."
-  );
-}
+    // --------------------------------------------
+    // VERIFY ALL 278 ORIGINAL SCANS
+    // --------------------------------------------
 
-    
-    // Verification completed successfully.
-// This approval applies only to the currently loaded manifest.
+    for (const entry of manifest.entries) {
 
-attentionReconciliationVerified = true;
+      const record =
+        recordMap.get(entry.transactionId);
+
+      if (
+        !record ||
+        record.status !== config.expectedLocalStatus ||
+        !record.backendResult ||
+        record.backendResult.status !==
+          config.expectedLocalBackendStatus ||
+        record.token !== entry.token ||
+        record.capturedAt !== entry.capturedAt ||
+        record.scannerDevice !== entry.scannerDevice
+      ) {
+        throw new Error(
+          "Original scan evidence mismatch: " +
+          entry.transactionId
+        );
+      }
+
+      if (
+        existingIds.has(entry.transactionId)
+      ) {
+        throw new Error(
+          "Reconciliation audit already exists: " +
+          entry.transactionId
+        );
+      }
+    }
+
+    // --------------------------------------------
+    // CALCULATE OUTSTANDING ATTENTION RECORDS
+    // --------------------------------------------
+
+    const unresolvedAttention =
+      records.filter(function(record) {
+
+        return (
+          record.status === "ATTENTION" &&
+          !resolvedIds.has(record.transactionId)
+        );
+
+      });
+
+    const remainingAttention =
+      unresolvedAttention.filter(function(record) {
+
+        return !ids.has(record.transactionId);
+
+      });
+
+    // --------------------------------------------
+    // FINAL SAFETY CHECK
+    // --------------------------------------------
+
+    if (
+      attentionReconciliationManifest !== manifest ||
+      syncWorkerRunning ||
+      scanLocked ||
+      attentionReconciliationRunning
+    ) {
+      throw new Error(
+        "Scanner state changed during verification."
+      );
+    }
+
+    attentionReconciliationVerified = true;
+
+    const result = {
+
+      success: true,
+
+      approvedTransactions:
+        manifest.entries.length,
+
+      existingAuditEntries:
+        resolutions.length,
+
+      unresolvedAttentionBefore:
+        unresolvedAttention.length,
+
+      projectedUnresolvedAttentionAfter:
+        remainingAttention.length,
+
+      fingerprintVerified: true,
+
+      originalScansVerified: true,
+
+      originalScansModified: false,
+
+      auditRecordsModified: false,
+
+      attendanceServerRequests: 0
+
+    };
 
     statusBox.textContent =
-      "VERIFICATION PASSED: 243 matching ATTENTION transactions. " +
-      "239 reported exact matches; 4 indirect evidence cases. " +
-      "Existing audit entries: " + alreadyRecorded + ". " +
-      "No records modified.";
+      "VERIFICATION PASSED: " +
+      result.approvedTransactions +
+      " recovered transactions verified. " +
+      result.existingAuditEntries +
+      " existing audit entries preserved. " +
+      "Projected outstanding ATTENTION: " +
+      result.projectedUnresolvedAttentionAfter +
+      ". No records modified.";
 
     console.log(
-      "HHA ATTENTION reconciliation verification passed.",
-      {
-        total: 243,
-        exactReported: 239,
-        indirect: 4,
-        existingAuditEntries: alreadyRecorded
-      }
+      "HHA Historical Recovery Reconciliation",
+      result
     );
 
   } catch (error) {
@@ -1567,15 +1697,16 @@ attentionReconciliationVerified = true;
     attentionReconciliationVerified = false;
 
     statusBox.textContent =
-      "VERIFICATION FAILED: " + error.message;
+      "VERIFICATION FAILED: " +
+      error.message;
 
     console.error(
-      "ATTENTION reconciliation verification:",
+      "Historical recovery reconciliation:",
       error
     );
-
   }
 }
+
 
   // ====================================================
 // HISTORICAL ATTENTION RECONCILIATION
@@ -1584,125 +1715,635 @@ attentionReconciliationVerified = true;
 
 // Performs one atomic, all-or-nothing write of resolution audit entries.
 // The scanTransactions store is READ ONLY; no attendance server requests occur.
-function writeAttentionResolutionAuditAtomically(manifest) {
-  return new Promise(function(resolve, reject) {
-    const tx = db.transaction(
-      [STORE_NAME, ATTENTION_RESOLUTION_STORE], "readwrite"
-    );
-    const originals = tx.objectStore(STORE_NAME);
-    const audits = tx.objectStore(ATTENTION_RESOLUTION_STORE);
-    const manifestIds = new Set(manifest.entries.map(function(e) { return e.transactionId; }));
-    const approvedAt = new Date().toISOString();
-    let failure = null;
-    let checked = false;
 
-    function fail(message) {
-      failure = new Error(message);
-      try { tx.abort(); } catch (ignored) {}
+function writeAttentionResolutionAuditAtomically(manifest) {
+
+  return new Promise(function(resolve, reject) {
+
+    const config =
+      HISTORICAL_RECOVERY_RECONCILIATION_V10;
+
+    const approvedFingerprint =
+      "eacc9509d76a8700149a0648d11c141fe7c07d059544531fa67c27c0a2dfe468";
+
+    // --------------------------------------------
+    // EXECUTION SAFEGUARDS
+    // --------------------------------------------
+
+    if (
+      !ATTENTION_RECONCILIATION_ENABLED ||
+      !attentionReconciliationRunning ||
+      !db ||
+      syncWorkerRunning ||
+      scanLocked ||
+      !manifest ||
+      manifest !== attentionReconciliationManifest ||
+      manifest.fingerprint !== approvedFingerprint ||
+      !Array.isArray(manifest.entries) ||
+      manifest.entries.length !== config.expectedCount
+    ) {
+
+      reject(
+        new Error(
+          "Historical reconciliation execution is not authorised."
+        )
+      );
+
+      return;
     }
 
-    const originalsRequest = originals.getAll();
-    originalsRequest.onerror = function() { fail("Could not re-read original scans."); };
-    originalsRequest.onsuccess = function() {
-      const all = originalsRequest.result || [];
-      const attention = all.filter(function(r) { return r.status === "ATTENTION"; });
-      if (attention.length !== 243 ||
-          attention.some(function(r) { return !manifestIds.has(r.transactionId); })) {
-        fail("ATTENTION set changed since verification. Nothing written.");
-        return;
-      }
-      const recordMap = new Map(all.map(function(r) { return [r.transactionId, r]; }));
-      if (manifest.entries.some(function(e) {
-        const r = recordMap.get(e.transactionId);
-        return !r || r.status !== "ATTENTION" || !r.backendResult ||
-          r.backendResult.status !== "UNKNOWN" ||
-          e.expectedStatus !== "ATTENTION" || e.expectedBackendStatus !== "UNKNOWN" ||
-          !["EXACT_TRANSACTION_MATCH_REPORTED", "INDIRECT_ATTENDANCE_FOUND"].includes(e.classification);
-      })) {
-        fail("A historical transaction changed. Nothing written.");
-        return;
-      }
-      const auditRequest = audits.getAll();
-      auditRequest.onerror = function() { fail("Could not check existing audits."); };
-      auditRequest.onsuccess = function() {
-        const existing = auditRequest.result || [];
-        if (existing.some(function(a) { return manifestIds.has(a.transactionId); })) {
-          fail("One or more reconciliation audits already exist. Nothing written.");
-          return;
-        }
-        checked = true;
-        manifest.entries.forEach(function(e) {
-          // add(), not put(): never overwrite an existing audit entry.
-          audits.add({
-            transactionId: e.transactionId,
-            resolutionStatus: "RESOLVED",
-            classification: e.classification,
-            evidenceLevel: e.classification === "INDIRECT_ATTENDANCE_FOUND"
-              ? "INDIRECT_ONLY_NO_EXACT_TRANSACTION_MATCH"
-              : "EXACT_TRANSACTION_MATCH_REPORTED",
-            resolutionReason: "Historical ATTENTION reconciliation following attendance-log review; original scan preserved",
-            resolvedAt: approvedAt,
-            sourceBackup: manifest.sourceBackup,
-            manifestFingerprint: "d80b486d9bf172876e0af3a504899f0db8c0320cae33db0707ff5239cc7da7b0",
-            auditOnly: true
-          });
-        });
+    const manifestIds = new Set(
+      manifest.entries.map(function(entry) {
+        return entry.transactionId;
+      })
+    );
+
+    if (
+      manifestIds.size !== config.expectedCount
+    ) {
+
+      reject(
+        new Error(
+          "Duplicate or missing transaction IDs."
+        )
+      );
+
+      return;
+    }
+
+    // --------------------------------------------
+    // OPEN ATOMIC DATABASE TRANSACTION
+    // --------------------------------------------
+
+    const tx = db.transaction(
+      [
+        STORE_NAME,
+        ATTENTION_RESOLUTION_STORE
+      ],
+      "readwrite"
+    );
+
+    const originals =
+      tx.objectStore(STORE_NAME);
+
+    const audits =
+      tx.objectStore(
+        ATTENTION_RESOLUTION_STORE
+      );
+
+    const approvedAt =
+      new Date().toISOString();
+
+    let failure = null;
+    let checked = false;
+    let writtenCount = 0;
+
+    function fail(message) {
+
+      failure = new Error(message);
+
+      try {
+        tx.abort();
+      } catch (ignored) {}
+
+    }
+
+    // --------------------------------------------
+    // RE-READ ORIGINAL SCANNER RECORDS
+    // --------------------------------------------
+
+    const originalsRequest =
+      originals.getAll();
+
+    originalsRequest.onerror =
+      function() {
+
+        fail(
+          "Could not re-read original scans."
+        );
+
       };
-    };
+
+    originalsRequest.onsuccess =
+      function() {
+
+        const all =
+          originalsRequest.result || [];
+
+        const recordMap = new Map(
+          all.map(function(record) {
+
+            return [
+              record.transactionId,
+              record
+            ];
+
+          })
+        );
+
+        // ----------------------------------------
+        // REVALIDATE EVERY APPROVED TRANSACTION
+        // ----------------------------------------
+
+        for (const entry of manifest.entries) {
+
+          const record =
+            recordMap.get(entry.transactionId);
+
+          if (
+            !record ||
+            record.status !==
+              config.expectedLocalStatus ||
+            !record.backendResult ||
+            record.backendResult.status !==
+              config.expectedLocalBackendStatus ||
+            record.token !== entry.token ||
+            record.capturedAt !== entry.capturedAt ||
+            record.scannerDevice !==
+              config.scannerDevice ||
+            entry.scannerDevice !==
+              config.scannerDevice ||
+            entry.classification !==
+              config.classification ||
+            entry.expectedStatus !==
+              config.expectedLocalStatus ||
+            entry.expectedBackendStatus !==
+              config.expectedLocalBackendStatus ||
+            entry.expectedServerStatus !==
+              config.expectedServerStatus ||
+            !Number.isInteger(
+              entry.recoveredLogRow
+            ) ||
+            entry.recoveredLogRow < 2
+          ) {
+
+            fail(
+              "Original scan evidence changed: " +
+              entry.transactionId +
+              ". Nothing written."
+            );
+
+            return;
+          }
+        }
+
+        // ----------------------------------------
+        // CHECK EXISTING RECONCILIATION AUDITS
+        // ----------------------------------------
+
+        const auditRequest =
+          audits.getAll();
+
+        auditRequest.onerror =
+          function() {
+
+            fail(
+              "Could not verify existing audits."
+            );
+
+          };
+
+        auditRequest.onsuccess =
+          function() {
+
+            const existing =
+              auditRequest.result || [];
+
+            if (
+              existing.some(function(audit) {
+
+                return manifestIds.has(
+                  audit.transactionId
+                );
+
+              })
+            ) {
+
+              fail(
+                "One or more approved transactions " +
+                "already have reconciliation audits. " +
+                "Nothing written."
+              );
+
+              return;
+            }
+
+            checked = true;
+
+            // ------------------------------------
+            // CREATE NEW AUDIT ENTRIES ONLY
+            // ------------------------------------
+
+            for (const entry of manifest.entries) {
+
+              const request = audits.add({
+
+                transactionId:
+                  entry.transactionId,
+
+                resolutionStatus:
+                  "RESOLVED",
+
+                classification:
+                  config.classification,
+
+                evidenceLevel:
+                  "VERIFIED_SERVER_COMPLETION",
+
+                resolutionReason:
+                  "Historical departure recovered " +
+                  "and verified by server-side " +
+                  "integrity audit. Original " +
+                  "scanner transaction preserved.",
+
+                resolvedAt:
+                  approvedAt,
+
+                sourceBackup:
+                  manifest.sourceBackup || "",
+
+                manifestFingerprint:
+                  approvedFingerprint,
+
+                recoveryVersion:
+                  config.version,
+
+                recoveredLogRow:
+                  entry.recoveredLogRow,
+
+                originalCapturedAt:
+                  entry.capturedAt,
+
+                scannerDevice:
+                  entry.scannerDevice,
+
+                verifiedServerStatus:
+                  config.expectedServerStatus,
+
+                auditOnly:
+                  true
+
+              });
+
+              request.onsuccess =
+                function() {
+                  writtenCount++;
+                };
+
+              request.onerror =
+                function() {
+
+                  fail(
+                    "Could not create audit for " +
+                    entry.transactionId
+                  );
+
+                };
+            }
+          };
+      };
+
+    // --------------------------------------------
+    // CONFIRM ATOMIC COMMIT
+    // --------------------------------------------
+
     tx.oncomplete = function() {
-      if (checked) resolve(243);
-      else reject(new Error("Audit transaction completed without validation."));
+
+      if (
+        checked &&
+        writtenCount === config.expectedCount
+      ) {
+
+        resolve(writtenCount);
+
+      } else {
+
+        reject(
+          new Error(
+            "Unexpected audit completion count. " +
+            "Inspect scanner backup before retrying."
+          )
+        );
+
+      }
     };
-    tx.onabort = function() { reject(failure || tx.error || new Error("Audit transaction aborted; no changes committed.")); };
-    tx.onerror = function() { /* onabort reports transaction failure */ };
+
+    tx.onabort = function() {
+
+      reject(
+        failure ||
+        tx.error ||
+        new Error(
+          "Audit transaction aborted. " +
+          "No changes committed."
+        )
+      );
+
+    };
+
+    tx.onerror = function() {
+
+      // Transaction abort handler reports failure.
+
+    };
+
   });
 }
 
+
 async function executeAttentionReconciliation() {
-  const statusBox = document.getElementById("attentionReconciliationStatus");
+
+  const statusBox =
+    document.getElementById(
+      "attentionReconciliationStatus"
+    );
+
+  const config =
+    HISTORICAL_RECOVERY_RECONCILIATION_V10;
+
+  // --------------------------------------------
+  // CHECK EXECUTION AUTHORISATION
+  // --------------------------------------------
+
   if (!ATTENTION_RECONCILIATION_ENABLED) {
-    statusBox.textContent = "Reconciliation execution is disabled. No changes made.";
+
+    statusBox.textContent =
+      "Reconciliation execution is disabled. " +
+      "No changes made.";
+
     return;
   }
+
   if (!isAttentionReconciliationSafeToRun()) {
-    statusBox.textContent = "Scanner busy, unavailable, or manifest not verified. No changes made.";
+
+    statusBox.textContent =
+      "Scanner busy, unavailable, or manifest " +
+      "not verified. No changes made.";
+
     return;
   }
+
+  const approvedManifest =
+    attentionReconciliationManifest;
+
+  // --------------------------------------------
+  // REQUIRE FINAL OPERATOR CONFIRMATION
+  // --------------------------------------------
+
   const approved = confirm(
+
     "FINAL CONFIRMATION — HHA SCANNER\n\n" +
-    "Create 243 local reconciliation AUDIT entries?\n" +
-    "239 have reported exact transaction matches.\n" +
-    "4 have INDIRECT attendance evidence only, NOT exact transaction matches.\n\n" +
-    "This hides the 243 from the ATTENTION counter while preserving all original scans.\n" +
-    "No Attendance Log changes and no notifications.\n\n" +
-    "Only continue on the ORIGINAL gate scanner/browser containing these records."
+
+    "Create " + config.expectedCount +
+    " historical recovery audit entries?\n\n" +
+
+    "All 278 departures have been recovered " +
+    "and verified on the attendance server.\n\n" +
+
+    "The original 243 reconciliation audits " +
+    "will be preserved.\n\n" +
+
+    "Original scanner records will not be " +
+    "deleted or modified.\n\n" +
+
+    "The nine unresolved historical exceptions " +
+    "will remain outstanding.\n\n" +
+
+    "No attendance resubmission, Attendance Log " +
+    "changes or notifications will occur.\n\n" +
+
+    "Continue only on Gate Scanner 1."
+
   );
+
   if (!approved) {
-    statusBox.textContent = "Cancelled. No changes made.";
+
+    statusBox.textContent =
+      "Cancelled. No changes made.";
+
     return;
   }
-  // Recheck after confirmation, before taking the exclusive execution lock.
-  if (!isAttentionReconciliationSafeToRun()) {
-    statusBox.textContent = "Scanner state changed. Reconciliation cancelled.";
+
+  // --------------------------------------------
+  // REPEAT VERIFICATION BEFORE EXECUTION
+  // --------------------------------------------
+
+  await verifyAttentionReconciliationManifest();
+
+  if (
+    !isAttentionReconciliationSafeToRun() ||
+    attentionReconciliationManifest !==
+      approvedManifest
+  ) {
+
+    attentionReconciliationVerified = false;
+
+    statusBox.textContent =
+      "Final verification failed or scanner " +
+      "state changed. Nothing written.";
+
     return;
   }
+
+  // --------------------------------------------
+  // LOCK RECONCILIATION EXECUTION
+  // --------------------------------------------
+
   attentionReconciliationRunning = true;
-  invalidateScannerShutdownClearance();
-  attentionReconciliationVerified = false; // one-time approval
+
+  attentionReconciliationVerified = false;
+
+  let committedCount = 0;
+
   try {
-    const count = await writeAttentionResolutionAuditAtomically(attentionReconciliationManifest);
+
+    invalidateScannerShutdownClearance();
+
+    statusBox.textContent =
+      "Creating verified historical recovery " +
+      "audit entries. Please wait.";
+
+    // ------------------------------------------
+    // PERFORM ATOMIC AUDIT WRITE
+    // ------------------------------------------
+
+    committedCount =
+      await writeAttentionResolutionAuditAtomically(
+        approvedManifest
+      );
+
+    // ------------------------------------------
+    // VERIFY COMMITTED AUDIT ENTRIES
+    // ------------------------------------------
+
+    const resolutions =
+      await getAllAttentionResolutions();
+
+    const records =
+      await getAllLocalTransactions();
+
+    const resolutionMap = new Map(
+      resolutions.map(function(item) {
+
+        return [
+          item.transactionId,
+          item
+        ];
+
+      })
+    );
+
+    const verifiedCount =
+      approvedManifest.entries.filter(
+        function(entry) {
+
+          const audit =
+            resolutionMap.get(
+              entry.transactionId
+            );
+
+          return (
+            audit &&
+            audit.resolutionStatus === "RESOLVED" &&
+            audit.classification ===
+              config.classification &&
+            audit.manifestFingerprint ===
+              approvedManifest.fingerprint &&
+            audit.recoveredLogRow ===
+              entry.recoveredLogRow &&
+            audit.originalCapturedAt ===
+              entry.capturedAt &&
+            audit.scannerDevice ===
+              config.scannerDevice &&
+            audit.verifiedServerStatus ===
+              config.expectedServerStatus &&
+            audit.auditOnly === true
+          );
+
+        }
+      ).length;
+
+    if (
+      committedCount !== config.expectedCount ||
+      verifiedCount !== config.expectedCount
+    ) {
+
+      throw new Error(
+        "Post-write verification count mismatch."
+      );
+
+    }
+
+    const resolvedIds = new Set(
+      resolutions
+        .filter(function(item) {
+
+          return (
+            item.resolutionStatus === "RESOLVED"
+          );
+
+        })
+        .map(function(item) {
+
+          return item.transactionId;
+
+        })
+    );
+
+    const outstandingAttention =
+      records.filter(function(record) {
+
+        return (
+          record.status === "ATTENTION" &&
+          !resolvedIds.has(
+            record.transactionId
+          )
+        );
+
+      }).length;
+
+    // ------------------------------------------
+    // REFRESH SCANNER DISPLAY
+    // ------------------------------------------
+
     await updateRegistryCounts();
-    statusBox.textContent = "COMPLETE: " + count +
-      " historical ATTENTION scans reconciled. Original scans preserved. " +
-      "Four cases have indirect evidence only. Download a new scanner backup.";
+
+    const result = {
+
+      success: true,
+
+      newAuditEntries:
+        committedCount,
+
+      newAuditEntriesVerified:
+        verifiedCount,
+
+      totalAuditEntries:
+        resolutions.length,
+
+      outstandingAttention:
+        outstandingAttention,
+
+      originalScansModified:
+        false,
+
+      attendanceServerRequests:
+        0,
+
+      notificationsSent:
+        false
+
+    };
+
+    statusBox.textContent =
+      "COMPLETE: " +
+      committedCount +
+      " historical recovery audits created " +
+      "and verified. Total audits: " +
+      resolutions.length +
+      ". Outstanding ATTENTION: " +
+      outstandingAttention +
+      ". Original scans preserved. " +
+      "Download a fresh scanner backup.";
+
+    console.log(
+      "HHA Historical Recovery Reconciliation Complete",
+      result
+    );
+
   } catch (error) {
-    statusBox.textContent = "RECONCILIATION FAILED: " + error.message +
-      " Check registry and backup before retrying.";
-    console.error("ATTENTION reconciliation failed:", error);
+
+    if (committedCount > 0) {
+
+      statusBox.textContent =
+        "AUDITS COMMITTED, BUT FINAL VERIFICATION " +
+        "OR DISPLAY REFRESH FAILED: " +
+        error.message +
+        ". Download a scanner backup. Do not retry.";
+
+    } else {
+
+      statusBox.textContent =
+        "RECONCILIATION NOT CONFIRMED: " +
+        error.message +
+        ". Inspect scanner records before retrying.";
+
+    }
+
+    console.error(
+      "Historical recovery reconciliation:",
+      error
+    );
+
   } finally {
+
     attentionReconciliationRunning = false;
+
+    attentionReconciliationVerified = false;
+
   }
 }
+
 
 async function loadAttentionReconciliationManifest(event) {
 
