@@ -6104,18 +6104,25 @@ async function closeHistoricalExceptionsV10(file) {
 
   try {
 
-    if (
-      !db ||
-      syncWorkerRunning ||
-      scanLocked ||
-      attentionReconciliationRunning ||
-      ATTENTION_RECONCILIATION_ENABLED
-    ) {
-      throw new Error(
-        "Scanner busy or reconciliation unavailable."
-      );
-    }
+    if (!db) {
+  throw new Error("BLOCKER: Database unavailable.");
+}
 
+if (syncWorkerRunning) {
+  throw new Error("BLOCKER: Sync worker running.");
+}
+
+if (scanLocked) {
+  throw new Error("BLOCKER: Scanner locked.");
+}
+
+if (attentionReconciliationRunning) {
+  throw new Error("BLOCKER: Reconciliation running.");
+}
+
+if (ATTENTION_RECONCILIATION_ENABLED) {
+  throw new Error("BLOCKER: Historical reconciliation enabled.");
+}
     if (!file) {
       throw new Error("Select the verified scanner backup.");
     }
